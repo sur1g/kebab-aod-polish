@@ -24,6 +24,8 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final long MIN_REAL_PICKUP_DEBOUNCE_MS = 400L;
 
     private static volatile long sLastAcceptedPickupMs = 0L;
+    private static volatile boolean sHandlerHooked = false;
+    private static volatile boolean sSysUiHooked = false;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -48,127 +50,167 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private void hookSystemUi(ClassLoader cl) {
-        try {
-            Class<?> dozeScreenState = XposedHelpers.findClass(
-                    "com.android.systemui.doze.DozeScreenState", cl);
-            Class<?> dozeState = XposedHelpers.findClass(
-                    "com.android.systemui.doze.DozeMachine$State", cl);
+        // Check if DozeScreenState actually exists in this classloader (ignore secondary overlays)
+        Class<?> dozeScreenState = XposedHelpers.findClassIfExists(
+                "com.android.systemui.doze.DozeScreenState", cl);
+        if (dozeScreenState == null) {
+            return;
+        }
 
-            XposedHelpers.findAndHookMethod(
-                    dozeScreenState,
-                    "transitionTo",
-                    dozeState,
-                    dozeState,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            try {
-                                Object self = param.thisObject;
-                                Object oldStateObj = param.args[0];
-                                Object newStateObj = param.args[1];
-                                String oldName = oldStateObj != null ? oldStateObj.toString() : "null";
-                                String newName = newStateObj != null ? newStateObj.toString() : "null";
-
-                                Handler handler = (Handler) XposedHelpers.getObjectField(self, "mHandler");
-                                Runnable pendingRunnable = (Runnable) XposedHelpers.getObjectField(self, "mApplyPendingScreenState");
-                                int pendingState = XposedHelpers.getIntField(self, "mPendingScreenState");
-
-                                boolean hasCb = handler != null && pendingRunnable != null && handler.hasCallbacks(pendingRunnable);
-                                if ("DOZE_AOD".equals(newName) && pendingState == DISPLAY_STATE_DOZE && hasCb) {
-                                    int delayMs = readDelayMs();
-                                    handler.removeCallbacks(pendingRunnable);
-                                    if (delayMs <= 0) {
-                                        handler.post(pendingRunnable);
-                                    } else {
-                                        handler.postDelayed(pendingRunnable, delayMs);
+        // Primary hook: intercept Handler.postDelayed(Runnable, 4000) from DozeScreenState.
+        // Works even if ART/R8 inlined transitionTo().
+        if (!sHandlerHooked) {
+            try {
+                XposedHelpers.findAndHookMethod(
+                        Handler.class,
+                        "postDelayed",
+                        Runnable.class,
+                        long.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                try {
+                                    long delay = (Long) param.args[1];
+                                    if (delay != 4000L && delay != 1200L) return;
+                                    Runnable r = (Runnable) param.args[0];
+                                    if (r == null) return;
+                                    String rName = r.getClass().getName();
+                                    if (rName.startsWith("com.android.systemui.doze.DozeScreenState")) {
+                                        long newDelay = readDelayMs();
+                                        param.args[1] = newDelay;
+                                        XposedBridge.log(TAG + "Shortened " + rName
+                                                + " postDelayed " + delay + "ms -> " + newDelay + "ms");
                                     }
-                                    XposedBridge.log(TAG + "Shortened DOZE transition " + oldName + " -> " + newName
-                                            + " (pendingState=" + pendingState + ", delayMs=" + delayMs + ")");
+                                } catch (Throwable t) {
+                                    XposedBridge.log(TAG + "postDelayed hook err: " + t);
                                 }
-                            } catch (Throwable t) {
-                                XposedBridge.log(TAG + "transitionTo hook err: " + t);
                             }
-                        }
-                    });
-            XposedBridge.log(TAG + "Hooked SystemUI DozeScreenState.transitionTo");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "Failed to hook SystemUI: " + t);
+                        });
+                sHandlerHooked = true;
+                XposedBridge.log(TAG + "Hooked Handler.postDelayed for DozeScreenState");
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "Failed to hook Handler.postDelayed: " + t);
+            }
+        }
+
+        // Secondary diagnostic + backup hook on DozeScreenState.transitionTo
+        if (!sSysUiHooked) {
+            try {
+                Class<?> dozeState = XposedHelpers.findClass(
+                        "com.android.systemui.doze.DozeMachine$State", cl);
+                XposedHelpers.findAndHookMethod(
+                        dozeScreenState,
+                        "transitionTo",
+                        dozeState,
+                        dozeState,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                try {
+                                    Object self = param.thisObject;
+                                    String oldName = String.valueOf(param.args[0]);
+                                    String newName = String.valueOf(param.args[1]);
+                                    Handler handler = (Handler) XposedHelpers.getObjectField(self, "mHandler");
+                                    Runnable pendingRunnable = (Runnable) XposedHelpers.getObjectField(self, "mApplyPendingScreenState");
+                                    int pendingState = XposedHelpers.getIntField(self, "mPendingScreenState");
+                                    boolean hasCb = handler != null && pendingRunnable != null && handler.hasCallbacks(pendingRunnable);
+                                    if ("DOZE_AOD".equals(newName) && pendingState == DISPLAY_STATE_DOZE && hasCb) {
+                                        int delayMs = readDelayMs();
+                                        handler.removeCallbacks(pendingRunnable);
+                                        if (delayMs <= 0) {
+                                            handler.post(pendingRunnable);
+                                        } else {
+                                            handler.postDelayed(pendingRunnable, delayMs);
+                                        }
+                                        XposedBridge.log(TAG + "transitionTo backup shortened "
+                                                + oldName + " -> " + newName + " delayMs=" + delayMs);
+                                    }
+                                } catch (Throwable t) {
+                                    XposedBridge.log(TAG + "transitionTo hook err: " + t);
+                                }
+                            }
+                        });
+                sSysUiHooked = true;
+                XposedBridge.log(TAG + "Hooked SystemUI DozeScreenState.transitionTo");
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "Failed to hook transitionTo: " + t);
+            }
         }
     }
 
     private void hookOplusDoze(ClassLoader cl) {
-        // 1. Fix PickupSensor 2500ms cooldown bug (value=1.0 put-down resets entryTimestamp)
-        try {
-            Class<?> pickupSensor = XposedHelpers.findClass(
-                    "org.lineageos.settings.doze.PickupSensor", cl);
-            XposedHelpers.findAndHookMethod(
-                    pickupSensor,
-                    "onSensorChanged",
-                    SensorEvent.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            try {
-                                SensorEvent event = (SensorEvent) param.args[0];
-                                if (event == null || event.values == null || event.values.length == 0) {
-                                    return;
-                                }
-                                float target = XposedHelpers.getFloatField(param.thisObject, "sensorValue");
-                                float val = event.values[0];
-                                if (Float.compare(val, target) == 0) {
-                                    long now = SystemClock.elapsedRealtime();
-                                    if (now - sLastAcceptedPickupMs < MIN_REAL_PICKUP_DEBOUNCE_MS) {
-                                        // Debounce double-fires from a single gesture
-                                        param.setResult(null);
+        Class<?> pickupSensor = XposedHelpers.findClassIfExists(
+                "org.lineageos.settings.doze.PickupSensor", cl);
+        if (pickupSensor != null) {
+            try {
+                XposedHelpers.findAndHookMethod(
+                        pickupSensor,
+                        "onSensorChanged",
+                        SensorEvent.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                try {
+                                    SensorEvent event = (SensorEvent) param.args[0];
+                                    if (event == null || event.values == null || event.values.length == 0) {
                                         return;
                                     }
-                                    sLastAcceptedPickupMs = now;
-                                    // Clear cooldown so genuine pickups never get dropped
-                                    XposedHelpers.setLongField(param.thisObject, "entryTimestamp", 0L);
-                                    XposedBridge.log(TAG + "PickupSensor fast-pass val=" + val);
+                                    float target = XposedHelpers.getFloatField(param.thisObject, "sensorValue");
+                                    float val = event.values[0];
+                                    if (Float.compare(val, target) == 0) {
+                                        long now = SystemClock.elapsedRealtime();
+                                        if (now - sLastAcceptedPickupMs < MIN_REAL_PICKUP_DEBOUNCE_MS) {
+                                            param.setResult(null);
+                                            return;
+                                        }
+                                        sLastAcceptedPickupMs = now;
+                                        XposedHelpers.setLongField(param.thisObject, "entryTimestamp", 0L);
+                                        XposedBridge.log(TAG + "PickupSensor fast-pass val=" + val);
+                                    }
+                                } catch (Throwable t) {
+                                    XposedBridge.log(TAG + "PickupSensor hook err: " + t);
                                 }
-                            } catch (Throwable t) {
-                                XposedBridge.log(TAG + "PickupSensor hook err: " + t);
                             }
-                        }
-                    });
-            XposedBridge.log(TAG + "Hooked OplusDoze PickupSensor.onSensorChanged");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "Failed to hook PickupSensor: " + t);
+                        });
+                XposedBridge.log(TAG + "Hooked OplusDoze PickupSensor.onSensorChanged");
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "Failed to hook PickupSensor: " + t);
+            }
         }
 
-        // 2. Ensure DozeService starts on BOOT_COMPLETED even when doze_always_on=1
-        try {
-            Class<?> receiver = XposedHelpers.findClass(
-                    "org.lineageos.settings.doze.BootCompletedReceiver", cl);
-            XposedHelpers.findAndHookMethod(
-                    receiver,
-                    "onReceive",
-                    Context.class,
-                    Intent.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            try {
-                                Context ctx = (Context) param.args[0];
-                                if (ctx == null) return;
-                                int aod = Settings.Secure.getInt(ctx.getContentResolver(), "doze_always_on", 0);
-                                if (aod == 1) {
-                                    Intent svc = new Intent();
-                                    svc.setComponent(new ComponentName(
-                                            PKG_OPLUS_DOZE,
-                                            "org.lineageos.settings.doze.DozeService"));
-                                    ctx.startService(svc);
-                                    XposedBridge.log(TAG + "Started OplusDoze/.DozeService on boot (AOD=1)");
+        Class<?> receiver = XposedHelpers.findClassIfExists(
+                "org.lineageos.settings.doze.BootCompletedReceiver", cl);
+        if (receiver != null) {
+            try {
+                XposedHelpers.findAndHookMethod(
+                        receiver,
+                        "onReceive",
+                        Context.class,
+                        Intent.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                try {
+                                    Context ctx = (Context) param.args[0];
+                                    if (ctx == null) return;
+                                    int aod = Settings.Secure.getInt(ctx.getContentResolver(), "doze_always_on", 0);
+                                    if (aod == 1) {
+                                        Intent svc = new Intent();
+                                        svc.setComponent(new ComponentName(
+                                                PKG_OPLUS_DOZE,
+                                                "org.lineageos.settings.doze.DozeService"));
+                                        ctx.startService(svc);
+                                        XposedBridge.log(TAG + "Started OplusDoze/.DozeService on boot (AOD=1)");
+                                    }
+                                } catch (Throwable t) {
+                                    XposedBridge.log(TAG + "BootCompletedReceiver hook err: " + t);
                                 }
-                            } catch (Throwable t) {
-                                XposedBridge.log(TAG + "BootCompletedReceiver hook err: " + t);
                             }
-                        }
-                    });
-            XposedBridge.log(TAG + "Hooked OplusDoze BootCompletedReceiver.onReceive");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "Failed to hook BootCompletedReceiver: " + t);
+                        });
+                XposedBridge.log(TAG + "Hooked OplusDoze BootCompletedReceiver.onReceive");
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "Failed to hook BootCompletedReceiver: " + t);
+            }
         }
     }
 }
