@@ -5,7 +5,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.hardware.SensorEvent;
 import android.os.Handler;
-import android.os.Message;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
@@ -23,6 +22,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String PKG_SYSTEMUI = "com.android.systemui";
     private static final String PKG_OPLUS_DOZE = "org.lineageos.settings.doze";
     private static final int DISPLAY_STATE_DOZE = 3;
+    private static final int DISPLAY_STATE_DOZE_SUSPEND = 4;
     private static final long MIN_REAL_PICKUP_DEBOUNCE_MS = 400L;
 
     private static volatile long sLastAcceptedPickupMs = 0L;
@@ -63,37 +63,6 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         sSysUiHooked = true;
 
-        // 1. Hook Handler.sendMessageDelayed(Message, long) (base method behind postDelayed)
-        try {
-            XposedHelpers.findAndHookMethod(
-                    Handler.class,
-                    "sendMessageDelayed",
-                    Message.class,
-                    long.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            long delay = (Long) param.args[1];
-                            if (delay != 4000L && delay != 1200L) return;
-                            Message msg = (Message) param.args[0];
-                            if (msg == null) return;
-                            Runnable cb = msg.getCallback();
-                            String cbName = cb != null ? cb.getClass().getName() : "null";
-                            if (cbName.startsWith("com.android.systemui.doze.DozeScreenState")) {
-                                long newDelay = readDelayMs();
-                                param.args[1] = newDelay;
-                                log("sendMessageDelayed shortened " + cbName + " " + delay + "ms -> " + newDelay + "ms");
-                            } else if (delay == 4000L) {
-                                log("seen 4000ms msg cb=" + cbName + " what=" + msg.what);
-                            }
-                        }
-                    });
-            log("Hooked Handler.sendMessageDelayed");
-        } catch (Throwable t) {
-            log("Failed Handler.sendMessageDelayed: " + t);
-        }
-
-        // 2. Hook DozeScreenState.transitionTo unconditionally for diagnosis + backup
         try {
             Class<?> dozeState = XposedHelpers.findClass(
                     "com.android.systemui.doze.DozeMachine$State", cl);
@@ -113,10 +82,10 @@ public class MainHook implements IXposedHookLoadPackage {
                                 Runnable pendingRunnable = (Runnable) XposedHelpers.getObjectField(self, "mApplyPendingScreenState");
                                 int pendingState = XposedHelpers.getIntField(self, "mPendingScreenState");
                                 boolean hasCb = handler != null && pendingRunnable != null && handler.hasCallbacks(pendingRunnable);
-                                log("transitionTo " + oldName + " -> " + newName
-                                        + " pending=" + pendingState + " hasCb=" + hasCb
-                                        + " r=" + (pendingRunnable != null ? pendingRunnable.getClass().getName() : "null"));
-                                if ("DOZE_AOD".equals(newName) && pendingState == DISPLAY_STATE_DOZE && hasCb) {
+
+                                if ("DOZE_AOD".equals(newName)
+                                        && (pendingState == DISPLAY_STATE_DOZE || pendingState == DISPLAY_STATE_DOZE_SUSPEND)
+                                        && hasCb) {
                                     int delayMs = readDelayMs();
                                     handler.removeCallbacks(pendingRunnable);
                                     if (delayMs <= 0) {
@@ -124,7 +93,8 @@ public class MainHook implements IXposedHookLoadPackage {
                                     } else {
                                         handler.postDelayed(pendingRunnable, delayMs);
                                     }
-                                    log("transitionTo forced delayMs=" + delayMs);
+                                    log("Shortened " + oldName + " -> " + newName
+                                            + " (pending=" + pendingState + ", delayMs=" + delayMs + ")");
                                 }
                             } catch (Throwable t) {
                                 log("transitionTo err: " + t);
