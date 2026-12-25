@@ -27,6 +27,8 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static volatile long sLastAcceptedPickupMs = 0L;
     private static volatile boolean sSysUiHooked = false;
+    private static volatile boolean sBatteryHooked = false;
+    private static volatile float sLastLoggedPackVoltage = -1f;
 
     private static void log(String msg) {
         Log.i(LTAG, msg);
@@ -37,6 +39,7 @@ public class MainHook implements IXposedHookLoadPackage {
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (PKG_SYSTEMUI.equals(lpparam.packageName)) {
             hookSystemUi(lpparam.classLoader);
+            hookBatteryStatus(lpparam.classLoader);
         } else if (PKG_OPLUS_DOZE.equals(lpparam.packageName)) {
             hookOplusDoze(lpparam.classLoader);
         }
@@ -104,6 +107,63 @@ public class MainHook implements IXposedHookLoadPackage {
             log("Hooked DozeScreenState.transitionTo");
         } catch (Throwable t) {
             log("Failed transitionTo: " + t);
+        }
+    }
+
+    private void hookBatteryStatus(ClassLoader cl) {
+        Class<?> batteryStatus = XposedHelpers.findClassIfExists(
+                "com.android.settingslib.fuelgauge.BatteryStatus", cl);
+        if (batteryStatus == null || sBatteryHooked) {
+            return;
+        }
+        sBatteryHooked = true;
+
+        try {
+            XposedHelpers.findAndHookConstructor(
+                    batteryStatus,
+                    Intent.class,
+                    boolean.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Object self = param.thisObject;
+                                float voltage = XposedHelpers.getFloatField(self, "maxChargingVoltage");
+                                float current = XposedHelpers.getFloatField(self, "maxChargingCurrent");
+                                // OnePlus 8T (kebab) uses a 2S dual-cell battery:
+                                // battery/voltage_now reports single-cell voltage (~3.0-4.6V, in uV),
+                                // while battery/current_now reports full pack current (in mA).
+                                // Only double when voltage looks like a single Li-ion cell (< 4.8V)
+                                // so we never double the 5.0V fallback default or already-2S values.
+                                if (voltage > 0f && voltage < 4_800_000f) {
+                                    float packVoltage = voltage * 2f;
+                                    XposedHelpers.setFloatField(self, "maxChargingVoltage", packVoltage);
+                                    float packWattage;
+                                    if (current > 0f) {
+                                        packWattage = Math.round((current * 0.001d) * (packVoltage * 0.001d));
+                                        XposedHelpers.setFloatField(self, "maxChargingWattage", packWattage);
+                                    } else {
+                                        float wattage = XposedHelpers.getFloatField(self, "maxChargingWattage");
+                                        packWattage = wattage > 0f ? wattage * 2f : wattage;
+                                        if (wattage > 0f) {
+                                            XposedHelpers.setFloatField(self, "maxChargingWattage", packWattage);
+                                        }
+                                    }
+                                    if (Math.abs(packVoltage - sLastLoggedPackVoltage) >= 100_000f) {
+                                        sLastLoggedPackVoltage = packVoltage;
+                                        log("2S battery fix: I=" + current + "mA, V="
+                                                + (voltage / 1_000_000f) + "->" + (packVoltage / 1_000_000f)
+                                                + "V, W=" + (packWattage / 1_000f) + "W");
+                                    }
+                                }
+                            } catch (Throwable t) {
+                                log("BatteryStatus err: " + t);
+                            }
+                        }
+                    });
+            log("Hooked BatteryStatus.<init> for 2S dual-cell fix");
+        } catch (Throwable t) {
+            log("Failed BatteryStatus.<init>: " + t);
         }
     }
 
