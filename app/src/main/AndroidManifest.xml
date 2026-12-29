@@ -2,18 +2,29 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application
         android:label="Kebab AOD Polish"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:theme="@android:style/Theme.DeviceDefault.DayNight">
         <meta-data
             android:name="xposedmodule"
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="Shorten SystemUI ENTER_DOZE_DELAY (4s AOD flash), fix OplusDoze PickupSensor 2.5s cooldown bug and DozeService boot start." />
+            android:value="All-in-one OnePlus 8T AOD suite: instant DOZE_AOD, 2S 65W battery readout fix, fast pickup wakeup, event-driven AOD timeout (5/10m), and put-down-to-AOD." />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />
         <meta-data
             android:name="xposedscope"
             android:resource="@array/xposed_scope" />
+
+        <activity
+            android:name=".ConfigActivity"
+            android:exported="true"
+            android:label="Kebab AOD Polish">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>
